@@ -9,6 +9,14 @@ from dataflow.utils.registry import OPERATOR_REGISTRY
 from dataflow.utils.storage import DataFlowStorage
 from dataflow import get_logger
 
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL | re.IGNORECASE)
+OUTER_ANSWER_RE = re.compile(r"^\s*<answer>\s*(.*?)\s*</answer>\s*$", flags=re.DOTALL | re.IGNORECASE)
+LEADING_ANALYSIS_RE = re.compile(r"^\s*(analysis|reasoning)\b[:：\s-]*", flags=re.IGNORECASE)
+TAG_START_RE = re.compile(r"<(?:chapter|empty)\b", flags=re.IGNORECASE)
+LINE_START_TAG_RE = re.compile(r"(?:^|\n)\s*<(?:chapter|empty)\b", flags=re.IGNORECASE)
+TRAILING_VALID_BLOCK_RE = re.compile(r"(</chapter>|<empty>\s*</empty>)", flags=re.DOTALL | re.IGNORECASE)
+
 @OPERATOR_REGISTRY.register()
 class LLMOutputParser(OperatorABC):
     def __init__(self, 
@@ -20,6 +28,41 @@ class LLMOutputParser(OperatorABC):
         self.mode = mode
         self.output_dir = output_dir
         self.intermediate_dir = intermediate_dir
+
+    def _sanitize_response(self, response: str, name: str) -> str:
+        cleaned = response.strip()
+        if not cleaned:
+            self.logger.warning(f"{name}: empty LLM response")
+            return cleaned
+
+        cleaned = THINK_BLOCK_RE.sub("", cleaned).strip()
+
+        answer_match = OUTER_ANSWER_RE.match(cleaned)
+        if answer_match and TAG_START_RE.search(answer_match.group(1)):
+            cleaned = answer_match.group(1).strip()
+
+        if not TAG_START_RE.search(cleaned):
+            analysis_trimmed = LEADING_ANALYSIS_RE.sub("", cleaned, count=1).lstrip()
+            if TAG_START_RE.search(analysis_trimmed):
+                cleaned = analysis_trimmed
+
+        tag_match = LINE_START_TAG_RE.search(cleaned)
+        if tag_match:
+            tag_start = cleaned.find("<", tag_match.start())
+            cleaned = cleaned[tag_start:]
+        else:
+            tag_match = TAG_START_RE.search(cleaned)
+        if tag_match:
+            if not cleaned.startswith("<"):
+                cleaned = cleaned[tag_match.start():]
+            trailing_matches = list(TRAILING_VALID_BLOCK_RE.finditer(cleaned))
+            if trailing_matches:
+                cleaned = cleaned[: trailing_matches[-1].end()].strip()
+        else:
+            self.logger.warning(
+                f"{name}: LLM response does not contain <chapter> or <empty> after sanitization"
+            )
+        return cleaned
         
     @staticmethod
     def get_desc(lang: str = "zh") -> str:
@@ -111,11 +154,16 @@ class LLMOutputParser(OperatorABC):
         # Response 转换
         for idx, row in dataframe.iterrows():
             converted_json_path = row[input_converted_layout_path_key]
-            response = Path(row[input_response_path_key]).read_text(encoding='utf-8')
             name = row[input_name_key]
+            response = Path(row[input_response_path_key]).read_text(encoding='utf-8')
+            response = self._sanitize_response(response, name)
             
             image_prefix = os.path.join(name, f"{self.mode}_images")
             qa_list = self._convert_response(response, converted_json_path, image_prefix)
+            if not qa_list and "<empty>" not in response.lower():
+                self.logger.warning(
+                    f"{name}: parser produced no qa pairs from sanitized {self.mode} response"
+                )
             output_qalist_path = os.path.join(self.output_dir, name, f"extracted_{self.mode}s.jsonl")
             os.makedirs(os.path.dirname(output_qalist_path), exist_ok=True)
             with open(output_qalist_path, 'w') as outfile:

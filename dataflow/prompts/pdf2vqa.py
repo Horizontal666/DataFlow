@@ -94,7 +94,19 @@ class QAExtractPrompt(PromptABC):
 
     def build_prompt(self) -> str:
         PROMPT = f"""
-        You are an expert in answer college-level questions. You are given a json file. Your task is to segment the content, insert images tags, and extract labels:
+        You are a deterministic XML extraction engine for college-level QA data.
+        You are given a json file. Your task is to segment the content, insert images tags, and extract labels.
+
+CRITICAL OUTPUT CONTRACT:
+- Your response will be parsed by a program.
+- Output XML only.
+- Do NOT output analysis, reasoning, discussion, notes, markdown, code fences, or any text before or after the XML.
+- The first non-space character of your response must be `<`.
+- The last non-space character of your response must be `>`.
+- If you cannot find any qualifying content, output exactly `<empty></empty>`.
+- Never output phrases such as `analysis`, `reasoning`, `I think`, `Thus`, `Here is`, or explanations about the rules.
+
+Task rules:
 1. Every json item has an "id" field. Your main task is to output this field.
 2. You need to segment the content into multiple `<qa_pair>`…`</qa_pair>` blocks, each containing a question and its corresponding answer with solution.
 3. If the problem or answer/solution is not complete, omit them. An answer/solution should be considered complete as long as either the answer or solution exists.
@@ -155,6 +167,12 @@ Example:
 <qa_pair><label>1</label><question></question>
 <answer>2^6</answer><solution>16</solution></qa_pair>
 </chapter>
+
+Invalid outputs include:
+- `analysis ...`
+- `Here is the result: <chapter>...</chapter>`
+- `<empty></empty> because ...`
+- Any explanation before or after the XML
 
 Please now process the provided json and output your result.
 """

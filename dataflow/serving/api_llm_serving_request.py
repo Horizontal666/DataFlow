@@ -4,6 +4,7 @@ import requests
 from requests.adapters import HTTPAdapter
 import os
 import logging
+import random
 from ..logger import get_logger
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
@@ -25,6 +26,8 @@ class APILLMServing_request(LLMServingABC):
                  temperature: float = 0.0,
                  max_workers: int = 10,
                  max_retries: int = 5,
+                 retry_base_sleep: float = 1.0,
+                 retry_jitter: float = 0.3,
                  connect_timeout: float = 10.0,
                  read_timeout: float = 120.0,
                  **configs : dict
@@ -35,6 +38,8 @@ class APILLMServing_request(LLMServingABC):
         # self.temperature = temperature
         self.max_workers = max_workers
         self.max_retries = max_retries
+        self.retry_base_sleep = max(0.0, float(retry_base_sleep))
+        self.retry_jitter = max(0.0, float(retry_jitter))
 
         self.timeout = (connect_timeout, read_timeout)  # (connect timeout, read timeout)
         # check for deprecated timeout
@@ -176,13 +181,19 @@ class APILLMServing_request(LLMServingABC):
             # ✅ 1) 连接阶段超时：认为“根本连不上” => 统一抛 RuntimeError（Win/Linux 一致）
             except requests.exceptions.ConnectTimeout as e:
                 cost = time.time() - start
-                self.logger.error(f"API connect timeout (id={id}) cost={cost:.2f}s: {e}")
-                raise RuntimeError(f"Cannot connect to LLM server (connect timeout): {e}") from e
+                warnings.warn(f"API connect timeout (id={id}) cost={cost:.2f}s: {e}", RuntimeWarning)
+                return id, None
 
             # ✅ 2) 读超时：服务可达但没有数据（排队/推理太久）=> warn + None
             except requests.exceptions.ReadTimeout as e:
                 cost = time.time() - start
                 warnings.warn(f"API read timeout (id={id}) cost={cost:.2f}s: {e}", RuntimeWarning)
+                return id, None
+
+            # ✅ 2.5) SSL 错误（常见于并发高/链路抖动），走重试流程
+            except requests.exceptions.SSLError as e:
+                cost = time.time() - start
+                warnings.warn(f"API SSL error (id={id}) cost={cost:.2f}s: {e}", RuntimeWarning)
                 return id, None
 
             # ✅ 3) 其他 Timeout（极少）按 warn 处理
@@ -203,12 +214,12 @@ class APILLMServing_request(LLMServingABC):
 
                 # 连接阶段超时在某些平台也可能表现为 ConnectionError 文本
                 if "connect timeout" in msg or ("timed out" in msg and "connect" in msg):
-                    self.logger.error(f"API connect timeout (id={id}) cost={cost:.2f}s: {e}")
-                    raise RuntimeError(f"Cannot connect to LLM server (connect timeout): {e}") from e
+                    warnings.warn(f"API connect timeout (id={id}) cost={cost:.2f}s: {e}", RuntimeWarning)
+                    return id, None
 
-                # 其它连接错误：refused/reset/remote disconnected 等 => 统一抛 RuntimeError
-                self.logger.error(f"API connection error (id={id}) cost={cost:.2f}s: {e}")
-                raise RuntimeError(f"Cannot connect to LLM server: {e}") from e
+                # 其它连接错误：refused/reset/remote disconnected 等，走重试
+                warnings.warn(f"API connection error (id={id}) cost={cost:.2f}s: {e}", RuntimeWarning)
+                return id, None
 
             except Exception as e:
                 cost = time.time() - start
@@ -216,11 +227,18 @@ class APILLMServing_request(LLMServingABC):
                 return id, None
         
     def _api_chat_id_retry(self, id, payload, model, is_embedding : bool = False, json_schema: dict = None):
-        for i in range(self.max_retries):
-            id, response = self._api_chat_with_id(id, payload, model, is_embedding, json_schema)
+        for i in range(max(1, self.max_retries)):
+            try:
+                id, response = self._api_chat_with_id(id, payload, model, is_embedding, json_schema)
+            except Exception as e:
+                # worker 内部兜底：保证单条失败不会让 future 崩溃
+                self.logger.error(f"Retry wrapper error (id={id}, attempt={i+1}/{self.max_retries}): {e}")
+                response = None
             if response is not None:
                 return id, response
-            time.sleep(2**i)
+            sleep_seconds = self.retry_base_sleep * (2 ** i) + random.random() * self.retry_jitter
+            time.sleep(sleep_seconds)
+        self.logger.error(f"API request exhausted retries (id={id}, max_retries={self.max_retries})")
         return id, None    
     
     def _run_threadpool(self, task_args_list: list[dict], desc: str) -> list:

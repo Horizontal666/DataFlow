@@ -19,12 +19,20 @@ import threading
 import time
 import pytest
 import requests
-from werkzeug.serving import make_server
-from dummy_server import create_app
+try:
+    from werkzeug.serving import make_server
+    from dummy_server import create_app
+    _DUMMY_SERVER_IMPORT_ERROR = None
+except ModuleNotFoundError as exc:
+    make_server = None
+    create_app = None
+    _DUMMY_SERVER_IMPORT_ERROR = exc
 
 class ServerThread(threading.Thread):
     def __init__(self, host: str, port: int):
         super().__init__(daemon=True)
+        if _DUMMY_SERVER_IMPORT_ERROR is not None:
+            raise RuntimeError(str(_DUMMY_SERVER_IMPORT_ERROR))
         self.host = host
         self.port = port
         self.app = create_app()
@@ -43,6 +51,8 @@ class ServerThread(threading.Thread):
 
 @pytest.fixture(scope="function")
 def dummy_server_base_url():
+    if _DUMMY_SERVER_IMPORT_ERROR is not None:
+        pytest.skip(f"dummy server dependencies unavailable: {_DUMMY_SERVER_IMPORT_ERROR}")
     server = ServerThread(host="127.0.0.1", port=0)
     server.start()
     base_url = f"http://127.0.0.1:{server.port}"

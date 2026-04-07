@@ -25,6 +25,7 @@ class LocalModelLLMServing_vllm(LLMServingABC):
                  vllm_seed: int = None,
                  vllm_max_model_len: int = None,
                  vllm_gpu_memory_utilization: float=0.9,
+                 vllm_enable_thinking: bool = True,
                  ):
         self.logger = get_logger()
         self.load_model(
@@ -40,6 +41,7 @@ class LocalModelLLMServing_vllm(LLMServingABC):
             vllm_seed=vllm_seed,
             vllm_max_model_len=vllm_max_model_len,
             vllm_gpu_memory_utilization=vllm_gpu_memory_utilization,
+            vllm_enable_thinking=vllm_enable_thinking,
         )
         self.backend_initialized = False
         
@@ -56,6 +58,7 @@ class LocalModelLLMServing_vllm(LLMServingABC):
                  vllm_seed: int = 42,
                  vllm_max_model_len: int = None,
                  vllm_gpu_memory_utilization: float=0.9,
+                 vllm_enable_thinking: bool = True,
                  ):
         
         self.hf_model_name_or_path = hf_model_name_or_path
@@ -70,6 +73,7 @@ class LocalModelLLMServing_vllm(LLMServingABC):
         self.vllm_seed = vllm_seed
         self.vllm_max_model_len = vllm_max_model_len
         self.vllm_gpu_memory_utilization = vllm_gpu_memory_utilization
+        self.vllm_enable_thinking = vllm_enable_thinking
         
     def start_serving(self):
         self.backend_initialized = True  
@@ -146,7 +150,7 @@ class LocalModelLLMServing_vllm(LLMServingABC):
             full_prompts,
             tokenize=False,
             add_generation_prompt=True,
-            enable_thinking=True,  # Set to False to strictly disable thinking
+            enable_thinking=self.vllm_enable_thinking,
         )
         if json_schema is not None:
             try:

@@ -5,10 +5,12 @@ from dataflow.utils.storage import DataFlowStorage
 from dataflow.core import OperatorABC
 import os
 from pathlib import Path
-from trafilatura import fetch_url, extract
 from urllib.parse import urlparse
 from tqdm import tqdm
 import requests
+import subprocess
+from functools import lru_cache
+from typing import Optional
 
 def is_url(string):
     try:
@@ -17,7 +19,81 @@ def is_url(string):
     except ValueError:
         return False
 
-def _parse_file_with_mineru(raw_file: str, output_file: str, mineru_backend: str = "vlm-vllm-engine") -> str:
+
+@lru_cache(maxsize=1)
+def _get_mineru_help_text():
+    try:
+        result = subprocess.run(
+            ["mineru", "--help"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return result.stdout or ""
+    except Exception:
+        return ""
+
+
+def _resolve_mineru_backend(requested_backend: str) -> str:
+    help_text = _get_mineru_help_text()
+    if not help_text:
+        return requested_backend
+
+    normalized_help = help_text.lower()
+    candidates = [requested_backend]
+    if requested_backend == "vlm-auto-engine":
+        candidates.extend(
+            ["vlm-sglang-engine", "vlm-vllm-engine", "vlm-transformers", "vlm-http-client"]
+        )
+    elif requested_backend == "vlm-sglang-engine":
+        candidates.extend(["vlm-auto-engine", "vlm-vllm-engine", "vlm-transformers"])
+    elif requested_backend == "vlm-vllm-engine":
+        candidates.extend(["vlm-auto-engine", "vlm-sglang-engine", "vlm-transformers"])
+
+    for candidate in candidates:
+        if candidate.lower() in normalized_help:
+            return candidate
+    return requested_backend
+
+
+def _mineru_supports_flag(flag: str) -> bool:
+    help_text = _get_mineru_help_text()
+    return bool(help_text) and flag in help_text
+
+def _build_mineru_env(
+    mineru_source: Optional[str] = None,
+    mineru_hf_home: Optional[str] = None,
+    mineru_tools_config_json: Optional[str] = None,
+    mineru_model_path: Optional[str] = None,
+    env_overrides: Optional[dict] = None,
+) -> dict:
+    env = os.environ.copy()
+    if mineru_source:
+        env["MINERU_MODEL_SOURCE"] = mineru_source
+    if mineru_hf_home:
+        env["HF_HOME"] = mineru_hf_home
+        env["HUGGINGFACE_HUB_CACHE"] = os.path.join(mineru_hf_home, "hub")
+    if mineru_tools_config_json:
+        env["MINERU_TOOLS_CONFIG_JSON"] = mineru_tools_config_json
+    if mineru_model_path:
+        env["MINERU_VL_MODEL_NAME"] = mineru_model_path
+    if env_overrides:
+        env.update({k: str(v) for k, v in env_overrides.items() if v is not None})
+    return env
+
+
+def _parse_file_with_mineru(
+    raw_file: str,
+    output_file: str,
+    mineru_backend: str = "vlm-vllm-engine",
+    mineru_source: Optional[str] = None,
+    mineru_hf_home: Optional[str] = None,
+    mineru_tools_config_json: Optional[str] = None,
+    mineru_server_url: Optional[str] = None,
+    mineru_model_path: Optional[str] = None,
+    env_overrides: Optional[dict] = None,
+) -> str:
     """
     Uses MinerU to parse PDF/image files (pdf/png/jpg/jpeg/webp/gif) into Markdown files.
 
@@ -52,11 +128,36 @@ Please make sure you have GPU on your machine.
         )
 
     logger=get_logger()
-    
-    os.environ['MINERU_MODEL_SOURCE'] = "local"  # 可选：从本地加载模型
 
-    # pipeline|vlm-transformers|vlm-vllm-engine|vlm-http-client
-    MinerU_Version = {"pipeline": "auto", "vlm-transformers": "vlm", 'vlm-vllm-engine': 'vlm', 'vlm-http-client': 'vlm'}
+    env = _build_mineru_env(
+        mineru_source=mineru_source,
+        mineru_hf_home=mineru_hf_home,
+        mineru_tools_config_json=mineru_tools_config_json,
+        mineru_model_path=mineru_model_path,
+        env_overrides=env_overrides,
+    )
+
+    requested_source = env.get("MINERU_MODEL_SOURCE")
+    if requested_source:
+        model_source = requested_source
+    elif mineru_backend == "pipeline":
+        model_source = "huggingface"
+    else:
+        model_source = "local"
+
+    env['MINERU_MODEL_SOURCE'] = model_source
+
+    resolved_backend = _resolve_mineru_backend(mineru_backend)
+
+    # pipeline|vlm-transformers|vlm-vllm-engine|vlm-http-client|vlm-sglang-engine|vlm-auto-engine
+    MinerU_Version = {
+        "pipeline": "auto",
+        "vlm-transformers": "vlm",
+        "vlm-vllm-engine": "vlm",
+        "vlm-http-client": "vlm",
+        "vlm-sglang-engine": "vlm",
+        "vlm-auto-engine": "vlm",
+    }
 
     raw_file = Path(raw_file)
     # import pdb; pdb.set_trace()
@@ -64,29 +165,35 @@ Please make sure you have GPU on your machine.
     intermediate_dir = output_file
     intermediate_dir = os.path.join(intermediate_dir, "mineru")
     
-    import subprocess
-
     command = [
         "mineru",
         "-p", raw_file,
         "-o", intermediate_dir,
-        "-b", mineru_backend,
-        "--source", "local"
+        "-b", resolved_backend,
     ]
+    if _mineru_supports_flag("--source") and not resolved_backend.endswith("-client"):
+        command.extend(["--source", model_source])
+    if resolved_backend.endswith("-client") and mineru_server_url:
+        command.extend(["-u", mineru_server_url])
 
     try:
         result = subprocess.run(
             command,
             #stdout=subprocess.DEVNULL,  
             #stderr=subprocess.DEVNULL,  
-            check=True  
+            check=True,
+            env=env,
         )
     except Exception as e:
         raise RuntimeError(f"Failed to process file with MinerU: {str(e)}")
 
     # Directory for storing raw data, including various MinerU parsing outputs.
     # You can customize which content to extract based on your needs.
-    PerItemDir = os.path.join(intermediate_dir, pdf_name, MinerU_Version[mineru_backend])
+    PerItemDir = os.path.join(
+        intermediate_dir,
+        pdf_name,
+        MinerU_Version.get(resolved_backend, MinerU_Version.get(mineru_backend, "vlm")),
+    )
 
     output_file = os.path.join(PerItemDir, f"{pdf_name}.md")
 
@@ -95,6 +202,14 @@ Please make sure you have GPU on your machine.
 
 
 def _parse_xml_to_md(raw_file:str=None, url:str=None, output_file:str=None):
+    try:
+        from trafilatura import extract, fetch_url
+    except ImportError as exc:
+        raise ImportError(
+            "trafilatura is required for HTML/XML/URL extraction in FileOrURLToMarkdownConverterBatch. "
+            "Install it to process non-PDF web sources."
+        ) from exc
+
     logger=get_logger()
     if(url):
         downloaded=fetch_url(url)
@@ -163,11 +278,25 @@ class FileOrURLToMarkdownConverterBatch(OperatorABC):
     Choose the appropriate backend based on your needs.  Defaults to "vlm-sglang-engine".
     For more details, refer to the MinerU GitHub: https://github.com/opendatalab/MinerU.
     """
-    def __init__(self, intermediate_dir: str = "intermediate", mineru_backend: str = "vlm-sglang-engine"):
+    def __init__(
+        self,
+        intermediate_dir: str = "intermediate",
+        mineru_backend: str = "vlm-sglang-engine",
+        mineru_source: Optional[str] = None,
+        mineru_hf_home: Optional[str] = None,
+        mineru_tools_config_json: Optional[str] = None,
+        mineru_server_url: Optional[str] = None,
+        mineru_model_path: Optional[str] = None,
+    ):
         self.logger = get_logger()
         self.intermediate_dir=intermediate_dir
         os.makedirs(self.intermediate_dir, exist_ok=True)
         self.mineru_backend = mineru_backend
+        self.mineru_source = mineru_source
+        self.mineru_hf_home = mineru_hf_home
+        self.mineru_tools_config_json = mineru_tools_config_json
+        self.mineru_server_url = mineru_server_url
+        self.mineru_model_path = mineru_model_path
 
     @staticmethod
     def get_desc(lang: str = "zh"):
@@ -262,7 +391,12 @@ class FileOrURLToMarkdownConverterBatch(OperatorABC):
                 output_file = _parse_file_with_mineru(
                     raw_file=content,
                     output_file=self.intermediate_dir,
-                    mineru_backend=self.mineru_backend
+                    mineru_backend=self.mineru_backend,
+                    mineru_source=self.mineru_source,
+                    mineru_hf_home=self.mineru_hf_home,
+                    mineru_tools_config_json=self.mineru_tools_config_json,
+                    mineru_server_url=self.mineru_server_url,
+                    mineru_model_path=self.mineru_model_path,
                 )
             elif ext in [".html", ".xml"]:
                 output_file = _parse_xml_to_md(raw_file=content, output_file=output_file)

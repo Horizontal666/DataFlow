@@ -24,6 +24,7 @@ class ChunkedPromptedGenerator(OperatorABC):
         system_prompt: str = "You are a helpful agent.",
         json_schema: dict = None,
         max_chunk_len: int = 128000,
+        batch_size: int = None,
         enc = tiktoken.get_encoding("cl100k_base"), # 支持len(enc.encode(text))的tokenizer都可以，比如tiktoken或HuggingFace的AutoTokenizer
         seperator: str = "\n",
     ):
@@ -32,6 +33,7 @@ class ChunkedPromptedGenerator(OperatorABC):
         self.system_prompt = system_prompt
         self.json_schema = json_schema
         self.max_chunk_len = max_chunk_len
+        self.batch_size = batch_size if batch_size and batch_size > 0 else None
         self.enc = enc
         self.separator = seperator
 
@@ -107,21 +109,52 @@ class ChunkedPromptedGenerator(OperatorABC):
             chunks = self._split_recursive(raw_content)
             self.logger.info(f"Row {i}: split into {len(chunks)} chunks")
 
-            system_prompt = self.system_prompt + "\n"
-            llm_inputs = [system_prompt + chunk for chunk in chunks]
-            all_llm_inputs.extend(llm_inputs)
+            all_llm_inputs.extend(chunks)
             row_chunk_map.append(len(chunks))
 
-        # === 一次性并发调用 ===
-        self.logger.info(f"Total {len(all_llm_inputs)} chunks to generate")
+        # === 小批次调用，避免超大prompt一次性打满vLLM ===
+        self.logger.info(
+            f"Total {len(all_llm_inputs)} chunks to generate"
+            + (
+                f" with batch_size={self.batch_size}"
+                if self.batch_size is not None
+                else " in one global batch"
+            )
+        )
 
         try:
-            if self.json_schema:
-                all_responses = self.llm_serving.generate_from_input(
-                    all_llm_inputs, json_schema=self.json_schema
-                )
+            if self.batch_size is None:
+                if self.json_schema:
+                    all_responses = self.llm_serving.generate_from_input(
+                        all_llm_inputs,
+                        system_prompt=self.system_prompt,
+                        json_schema=self.json_schema,
+                    )
+                else:
+                    all_responses = self.llm_serving.generate_from_input(
+                        all_llm_inputs,
+                        system_prompt=self.system_prompt,
+                    )
             else:
-                all_responses = self.llm_serving.generate_from_input(all_llm_inputs)
+                all_responses = []
+                for batch_start in range(0, len(all_llm_inputs), self.batch_size):
+                    batch_inputs = all_llm_inputs[batch_start:batch_start + self.batch_size]
+                    batch_end = batch_start + len(batch_inputs)
+                    self.logger.info(
+                        f"Generating chunk batch {batch_start}-{batch_end - 1} / {len(all_llm_inputs) - 1}"
+                    )
+                    if self.json_schema:
+                        batch_responses = self.llm_serving.generate_from_input(
+                            batch_inputs,
+                            system_prompt=self.system_prompt,
+                            json_schema=self.json_schema,
+                        )
+                    else:
+                        batch_responses = self.llm_serving.generate_from_input(
+                            batch_inputs,
+                            system_prompt=self.system_prompt,
+                        )
+                    all_responses.extend(batch_responses)
         except Exception as e:
             self.logger.error(f"Global generation failed: {e}")
             all_generated_results = [[] for _ in range(len(dataframe))]

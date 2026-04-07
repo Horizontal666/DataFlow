@@ -6,10 +6,16 @@ if TYPE_CHECKING:
     from .generate.kbc_chunk_generator_batch import KBCChunkGeneratorBatch
     # from .generate.file_or_url_to_markdown_converter import FileOrURLToMarkdownConverter
     from .generate.file_or_url_to_markdown_converter_batch import FileOrURLToMarkdownConverterBatch
+    from .generate.file_or_url_to_markdown_converter_flash import FileOrURLToMarkdownConverterFlash
     from .generate.file_or_url_to_markdown_converter_api import FileOrURLToMarkdownConverterAPI
     from .generate.kbc_text_cleaner import KBCTextCleaner
     from .generate.kbc_text_cleaner_batch import KBCTextCleanerBatch
     from .generate.mathbook_question_extract import MathBookQuestionExtract
+    from .generate.telemath_pdf_translation import PdfStructureProfiler
+    from .generate.telemath_pdf_translation import RepeatedTextWatermarkCleaner
+    from .generate.telemath_pdf_translation import MathDocumentSegmenter
+    from .generate.telemath_pdf_translation import StructuredProblemTranslator
+    from .generate.telemath_pdf_translation import EnglishPdfRenderer
     # from .generate.kbc_multihop_qa_generator import KBCMultiHopQAGenerator
     from .generate.kbc_multihop_qa_generator_batch import KBCMultiHopQAGeneratorBatch
     from .generate.qa_extract import QAExtractor
